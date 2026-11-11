@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use crate::{constants::CONGESTION_TRACING_LOG_LEVEL, rtte::RttEstimator};
 
-use super::CongestionController;
+use super::{CongestionController, DelaySample};
 
 pub struct TracingController<I> {
     inner: I,
@@ -89,5 +89,13 @@ where
             |s| s.inner,
             |s| s.inner.set_mss(mss)
         );
+    }
+
+    fn on_delay_sample(&mut self, now: Instant, sample: DelaySample) {
+        self.inner.on_delay_sample(now, sample);
+    }
+
+    fn on_send_round(&mut self, flight_size: usize, window_limited: bool) {
+        self.inner.on_send_round(flight_size, window_limited);
     }
 }
