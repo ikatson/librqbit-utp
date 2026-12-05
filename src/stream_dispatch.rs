@@ -1330,8 +1330,15 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
         // if we need to send a window update, also send immediately.
         // TODO: this is clumsy, but should do the job in case the reader was fully flow controlled.
         // NOTE: relies on rx_window being clamped by mss
+        // Also when the window has at least doubled by two segments or more:
+        // a sender that cannot fit a segment into a small window it was
+        // given waits for an update, and none would come while the window
+        // stays above zero.
         let current = self.rx_window();
-        let changed = (current == 0) ^ (self.last_sent_window == 0);
+        let mss = self.segment_sizes.mss() as u32;
+        let changed = (current == 0) ^ (self.last_sent_window == 0)
+            || (current >= self.last_sent_window.saturating_mul(2)
+                && current - self.last_sent_window >= 2 * mss);
         if changed {
             trace!(
                 self.last_sent_window,

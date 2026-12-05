@@ -6,7 +6,7 @@ use crate::{
     SocketOpts,
     message::UtpMessage,
     raw::{Type::*, UtpHeader},
-    stream_dispatch::tests::{calc_mtu_for_mss, make_test_vsock},
+    stream_dispatch::tests::{calc_mtu_for_mss, make_msg, make_test_vsock},
     test_util::setup_test_logging,
 };
 
@@ -392,4 +392,107 @@ async fn test_sends_up_to_remote_window_only_multi_msg() {
 
     t.poll_once_assert_pending().await;
     t.assert_sent_empty();
+}
+
+/// Spawns an incoming vsock with a `rx_bytes` receive buffer and returns a
+/// maker for the remote's data messages.
+fn spawn_receiver(
+    rx_bytes: usize,
+) -> (
+    crate::stream_dispatch::tests::TestVsock,
+    impl Fn(u16, usize) -> UtpMessage,
+) {
+    let opts = SocketOpts {
+        vsock_rx_bufsize_bytes: std::num::NonZeroUsize::new(rx_bytes),
+        ..Default::default()
+    };
+    let t = make_test_vsock(opts, true);
+    let connection_id = t.vsock.conn_id_send + 1;
+    let msg = move |seq_nr: u16, len: usize| {
+        make_msg(
+            UtpHeader {
+                htype: ST_DATA,
+                connection_id,
+                wnd_size: 1024 * 1024,
+                seq_nr: seq_nr.into(),
+                ack_nr: 100.into(),
+                ..Default::default()
+            },
+            &"a".repeat(len),
+        )
+    };
+    (t, msg)
+}
+
+fn windows(sent: &[UtpMessage]) -> Vec<u32> {
+    sent.iter().map(|m| m.header.wnd_size).collect()
+}
+
+#[tokio::test]
+async fn test_window_update_after_read_when_window_is_below_the_grown_mss() {
+    setup_test_logging();
+    // The MSS starts at 528 (the minimum MTU) and grows with the payloads
+    // that arrive. A free window under the grown MSS is advertised as zero,
+    // and the reader has to wake the dispatcher when it frees space, or the
+    // update never goes out and the remote waits.
+    let (mut t, msg) = spawn_receiver(3000);
+    t.poll_once_assert_pending().await;
+    t.take_sent();
+    tokio::spawn(t.vsock);
+    t.tx.send(msg(1, 1400)).unwrap();
+    t.tx.send(msg(2, 1000)).unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(
+        windows(&t.transport.take_sent_utpmessages()).last(),
+        Some(&0)
+    );
+
+    let mut buf = vec![0u8; 2400];
+    t.stream
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut buf)
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(
+        windows(&t.transport.take_sent_utpmessages()),
+        vec![2800],
+        "a window update after the read"
+    );
+}
+
+#[tokio::test]
+async fn test_window_update_after_read_when_a_small_window_doubles() {
+    setup_test_logging();
+    // A window above zero but smaller than the remote's next segment stops
+    // the remote just as a zero window does; once a read has more than
+    // doubled it, it must be advertised.
+    let (mut t, msg) = spawn_receiver(10_000);
+    t.poll_once_assert_pending().await;
+    t.take_sent();
+    tokio::spawn(t.vsock);
+    for seq_nr in 1..=6 {
+        t.tx.send(msg(seq_nr, 1400)).unwrap();
+    }
+    tokio::task::yield_now().await;
+    // 1600 bytes free: one 1400-byte segment.
+    assert_eq!(
+        windows(&t.transport.take_sent_utpmessages()).last(),
+        Some(&1400)
+    );
+
+    let mut buf = vec![0u8; 8400];
+    t.stream
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut buf)
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(
+        windows(&t.transport.take_sent_utpmessages()),
+        vec![9800],
+        "a window update after the read"
+    );
 }

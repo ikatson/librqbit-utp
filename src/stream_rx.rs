@@ -297,7 +297,9 @@ impl UserRxShared {
 pub struct UserRx {
     shared: Arc<UserRxShared>,
     ooq: OutOfOrderQueue,
-    max_incoming_payload: NonZeroUsize,
+    /// The reader wakes the dispatcher when it frees space while less than
+    /// this much is free: from then on a read can make a window update due.
+    wake_below: usize,
     last_remaining_rx_window: usize,
 }
 
@@ -327,7 +329,7 @@ impl UserRx {
         let write_half = UserRx {
             shared,
             ooq: out_of_order_queue,
-            max_incoming_payload,
+            wake_below: (max_rx_bytes.get() / 2).max(max_incoming_payload.get()),
             last_remaining_rx_window: max_rx_bytes.get(),
         };
         (write_half, read_half)
@@ -369,8 +371,7 @@ impl UserRx {
         let mut remaining_rx_window = {
             let mut g = self.shared.locked.lock();
             let remaining_window = g.queue.window();
-            if remaining_window.saturating_sub(filled_front_bytes) < self.max_incoming_payload.get()
-            {
+            if remaining_window.saturating_sub(filled_front_bytes) < self.wake_below {
                 update_optional_waker(&mut g.dispatcher_waker, cx);
             }
             remaining_window
