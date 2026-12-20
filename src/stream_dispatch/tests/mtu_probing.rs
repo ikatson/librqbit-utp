@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use tokio::io::AsyncWriteExt;
 
@@ -6,6 +6,7 @@ use crate::{
     SocketOpts,
     constants::{IPV4_HEADER, UDP_HEADER, UTP_HEADER},
     raw::{Type::*, UtpHeader},
+    seq_nr::SeqNr,
     stream_dispatch::tests::make_test_vsock,
     test_util::{cmphead::CmpUtpHeader, setup_test_logging},
 };
@@ -20,6 +21,35 @@ const fn calc_payload_size(mtu: u16) -> usize {
 
 fn p(mtu: u16) -> String {
     make_payload(calc_payload_size(mtu))
+}
+
+struct ExpectedPayloads {
+    data: String,
+    offsets: HashMap<SeqNr, usize>,
+    next_offset: usize,
+}
+
+impl ExpectedPayloads {
+    fn new(len: usize) -> Self {
+        Self {
+            data: (0..len)
+                .map(|i| char::from(b'!' + (i % 94) as u8))
+                .collect(),
+            offsets: HashMap::new(),
+            next_offset: 0,
+        }
+    }
+
+    fn fill(&mut self, packets: &mut [CmpUtpHeader]) {
+        for packet in packets {
+            let sequence = packet.seq_nr.unwrap();
+            // A smaller retry must start at the same byte as the failed probe.
+            let start = *self.offsets.entry(sequence).or_insert(self.next_offset);
+            let end = start + packet.payload.as_ref().unwrap().len();
+            packet.payload = Some(self.data[start..end].to_owned());
+            self.next_offset = end;
+        }
+    }
 }
 
 #[tokio::test]
@@ -147,11 +177,13 @@ async fn test_mtu_probing() {
         ]),
     ];
 
-    w.write_all(make_payload(200000).as_bytes()).await.unwrap();
+    let mut expected = ExpectedPayloads::new(200000);
+    w.write_all(expected.data.as_bytes()).await.unwrap();
 
     for command in commands {
         match command {
-            ExpectSend(sent) => {
+            ExpectSend(mut sent) => {
+                expected.fill(&mut sent);
                 t.poll_once_assert_pending().await;
                 assert_eq!(t.take_sent(), sent)
             }
@@ -203,7 +235,8 @@ async fn probe_retry_if_emsgsize() {
         .on_recovered(1024 * 1024, 100 * 1024 * 1024);
 
     let (_r, mut w) = t.stream.take().unwrap().split();
-    w.write_all(make_payload(30000).as_bytes()).await.unwrap();
+    let mut expected = ExpectedPayloads::new(30000);
+    w.write_all(expected.data.as_bytes()).await.unwrap();
 
     #[derive(Debug)]
     enum TestCommand {
@@ -264,7 +297,8 @@ async fn probe_retry_if_emsgsize() {
 
     for command in commands {
         match command {
-            ExpectSend(sent) => {
+            ExpectSend(mut sent) => {
+                expected.fill(&mut sent);
                 t.poll_once_assert_pending().await;
                 assert_eq!(t.take_sent(), sent)
             }
