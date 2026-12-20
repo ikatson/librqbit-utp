@@ -326,10 +326,19 @@ impl Segments {
         true
     }
 
+    fn rewind_discarded_probe(&mut self, probe: &Segment) {
+        // Its bytes are still in the send buffer and must be segmented again.
+        self.offset = probe.payload_offset_absolute;
+        self.len_bytes -= probe.payload_size;
+    }
+
     pub fn pop_mtu_probe(&mut self, seq_nr: SeqNr) -> bool {
         let last_segment_seq_nr = self.snd_una + self.segments.len() as u16 - 1;
         match self.segments.pop_back() {
-            Some(s) if last_segment_seq_nr == seq_nr && s.is_mtu_probe && !s.is_delivered => true,
+            Some(s) if last_segment_seq_nr == seq_nr && s.is_mtu_probe && !s.is_delivered => {
+                self.rewind_discarded_probe(&s);
+                true
+            }
             Some(s) => {
                 self.segments.push_back(s);
                 false
@@ -351,6 +360,7 @@ impl Segments {
                     PopExpiredProbe::Empty
                 }
                 (true, true) if s.retransmit_count() >= max_probe_retransmissions => {
+                    self.rewind_discarded_probe(&s);
                     PopExpiredProbe::Expired {
                         payload_size: s.payload_size,
                         rewind_to: self.snd_una + self.segments.len() as u16 - 1,
