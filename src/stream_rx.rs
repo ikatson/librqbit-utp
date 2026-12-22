@@ -416,6 +416,8 @@ impl UserRx {
             );
         }
 
+        self.ooq.release_if_drained();
+
         self.last_remaining_rx_window = remaining_rx_window;
         Ok(flushed_bytes)
     }
@@ -498,7 +500,13 @@ impl UserRx {
     }
 }
 
+/// An emptied queue of up to this many slots is kept, so that a download does
+/// not allocate on every poll. A larger one is freed whole.
+const OOQ_KEPT_SLOTS: usize = 64;
+
 pub struct OutOfOrderQueue {
+    /// Grows to the furthest offset received, up to `capacity`. A slot past the
+    /// end is an empty one.
     data: VecDeque<OoqMessage>,
     filled_front: usize,
     len: usize,
@@ -526,7 +534,7 @@ fn ooq_slot_is_default(slot: &OoqMessage) -> bool {
 impl OutOfOrderQueue {
     pub fn new(capacity: NonZeroUsize) -> Self {
         Self {
-            data: VecDeque::from(vec![Default::default(); capacity.get()]),
+            data: VecDeque::new(),
             filled_front: 0,
             len: 0,
             len_bytes: 0,
@@ -565,8 +573,14 @@ impl OutOfOrderQueue {
         self.filled_front -= 1;
         self.len -= 1;
         self.len_bytes -= len;
-        self.data.push_back(Default::default());
         Some(len)
+    }
+
+    /// Give back what a burst allocated, once nothing is queued.
+    fn release_if_drained(&mut self) {
+        if self.data.is_empty() && self.data.capacity() > OOQ_KEPT_SLOTS {
+            self.data = VecDeque::new();
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -653,7 +667,7 @@ impl OutOfOrderQueue {
 
         let effective_offset = offset + self.filled_front;
 
-        if effective_offset >= self.data.len() {
+        if effective_offset >= self.capacity {
             trace!(
                 offset,
                 self.filled_front, effective_offset, "message is past assembler's window"
@@ -667,6 +681,18 @@ impl OutOfOrderQueue {
             Type::ST_FIN => OoqMessage::Eof,
             _ => return Err(Error::BugInvalidMessageExpectedStDataOrFin),
         };
+
+        if effective_offset >= self.data.capacity() {
+            // Doubling, but never past the limit, which `VecDeque` cannot know.
+            let slots = (self.data.capacity() * 2)
+                .max(effective_offset + 1)
+                .min(self.capacity);
+            self.data.reserve_exact(slots - self.data.len());
+        }
+        if effective_offset >= self.data.len() {
+            self.data
+                .resize_with(effective_offset + 1, Default::default);
+        }
 
         let slot = self
             .data
@@ -722,6 +748,17 @@ mod tests {
                 ..Default::default()
             },
             payload,
+        )
+    }
+
+    fn fin(seq_nr: u16) -> UtpMessage {
+        UtpMessage::new_test(
+            crate::raw::UtpHeader {
+                htype: crate::raw::Type::ST_FIN,
+                seq_nr: seq_nr.into(),
+                ..Default::default()
+            },
+            b"",
         )
     }
 
@@ -963,5 +1000,166 @@ mod tests {
             asm.add_remove(msg_2, 2).unwrap(),
             AssemblerAddRemoveResult::AlreadyPresent
         );
+    }
+
+    #[test]
+    fn test_asm_allocates_nothing_until_a_packet_arrives() {
+        let asm = OutOfOrderQueue::new(NonZeroUsize::new(2000).unwrap());
+        assert_eq!(asm.data.capacity(), 0);
+        assert!(asm.selective_ack().is_none());
+    }
+
+    #[test]
+    fn test_asm_the_limit_is_the_capacity_not_the_slots_in_use() {
+        let mut asm = OutOfOrderQueue::new(NonZeroUsize::new(100).unwrap());
+        let far = msg(1, b"far");
+        assert_eq!(
+            asm.add_remove(far.clone(), 100).unwrap(),
+            AssemblerAddRemoveResult::Unavailable(far)
+        );
+        assert_eq!(asm.data.capacity(), 0, "a refused packet allocates nothing");
+        asm.add_remove(msg(2, b"last"), 99).unwrap();
+        assert_eq!(asm.data.len(), 100);
+    }
+
+    #[test]
+    fn test_asm_gives_the_slots_back_once_drained() {
+        let mut asm = OutOfOrderQueue::new(NonZeroUsize::new(2000).unwrap());
+        // Backwards, so that nothing can leave before the last one arrives.
+        for offset in (0..1000).rev() {
+            asm.add_remove(msg(offset as u16, b"x"), offset).unwrap();
+        }
+        while asm.send_front_if_fits(usize::MAX, |_| Ok(())).is_some() {}
+        asm.release_if_drained();
+        assert_eq!(asm.stored_packets(), 0);
+        assert_eq!(asm.data.capacity(), 0);
+    }
+
+    #[test]
+    fn test_asm_never_reserves_more_slots_than_its_capacity() {
+        // Not a power of two, so that plain doubling would pass it.
+        let mut asm = OutOfOrderQueue::new(NonZeroUsize::new(2000).unwrap());
+        // The first one is missing, so every other one stays queued.
+        for offset in 1..2000 {
+            asm.add_remove(msg(offset as u16, b"x"), offset).unwrap();
+            assert!(asm.data.capacity() <= 2000, "{} slots", asm.data.capacity());
+        }
+    }
+
+    /// `packets` of one byte, the first one last, so that all wait in the queue
+    /// and then leave together through `flush`.
+    async fn burst(user_rx: &mut UserRx, packets: usize) {
+        for offset in (1..packets).chain([0]) {
+            user_rx
+                .add_remove_test(msg(offset as u16, b"x"), offset)
+                .await
+                .unwrap();
+        }
+        poll_fn(|cx| Poll::Ready(user_rx.flush(cx))).await.unwrap();
+        assert!(user_rx.ooq.data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_asm_flush_frees_a_large_queue_and_keeps_a_small_one() {
+        let (mut user_rx, _read) = user_rx(1024 * 1024);
+        burst(&mut user_rx, 200).await;
+        assert_eq!(user_rx.ooq.data.capacity(), 0);
+        burst(&mut user_rx, 10).await;
+        assert!(user_rx.ooq.data.capacity() >= 10);
+    }
+
+    #[test]
+    fn test_asm_grows_by_doubling() {
+        let mut asm = OutOfOrderQueue::new(NonZeroUsize::new(2000).unwrap());
+        let mut growths = 0;
+        for offset in 1..1000 {
+            let before = asm.data.capacity();
+            asm.add_remove(msg(offset as u16, b"x"), offset).unwrap();
+            growths += usize::from(asm.data.capacity() != before);
+        }
+        assert!(growths <= 11, "{growths} reallocations for 1000 packets");
+    }
+
+    /// Random arrivals and flushes, against a queue that holds every slot.
+    #[test]
+    fn test_asm_matches_a_fully_allocated_model() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for _ in 0..200 {
+            let capacity = 1 + rand(150);
+            let mut asm = OutOfOrderQueue::new(NonZeroUsize::new(capacity).unwrap());
+            // model[i] is the payload held at slot i.
+            let mut model: std::collections::VecDeque<Option<usize>> =
+                std::iter::repeat_n(None, capacity).collect();
+            for _ in 0..600 {
+                let filled = model.iter().take_while(|s| s.is_some()).count();
+                if rand(4) == 0 {
+                    let refused = rand(5) == 0;
+                    let window = if rand(5) == 0 { rand(8) } else { usize::MAX };
+                    let sent =
+                        asm.send_front_if_fits(window, |m| if refused { Err(m) } else { Ok(()) });
+                    let expected = if filled > 0 && !refused && model[0].unwrap() <= window {
+                        let len = model.pop_front().unwrap();
+                        model.push_back(None);
+                        len
+                    } else {
+                        None
+                    };
+                    assert_eq!(sent, expected);
+                    asm.release_if_drained();
+                } else {
+                    let offset = if rand(2) == 0 { 0 } else { rand(capacity + 3) };
+                    // A FIN takes a slot and holds no bytes.
+                    let len = if rand(20) == 0 { 0 } else { 1 + rand(8) };
+                    let packet = if len == 0 {
+                        fin(0)
+                    } else {
+                        msg(0, &vec![1; len])
+                    };
+                    let full = model.iter().all(|s| s.is_some());
+                    let got = asm.add_remove(packet, offset).unwrap();
+                    let at = offset + filled;
+                    if full || at >= capacity {
+                        assert!(matches!(got, AssemblerAddRemoveResult::Unavailable(_)));
+                    } else if model[at].is_some() {
+                        assert_eq!(got, AssemblerAddRemoveResult::AlreadyPresent);
+                    } else {
+                        model[at] = Some(len);
+                        let now = model.iter().take_while(|s| s.is_some()).count();
+                        let bytes = model.range(filled..now).map(|s| s.unwrap()).sum();
+                        assert_eq!(
+                            got,
+                            AssemblerAddRemoveResult::Consumed {
+                                sequence_numbers: now - filled,
+                                bytes
+                            }
+                        );
+                    }
+                }
+                let filled = model.iter().take_while(|s| s.is_some()).count();
+                let held = model.iter().filter(|s| s.is_some()).count();
+                assert_eq!(asm.filled_front(), filled);
+                assert_eq!(asm.stored_packets(), held);
+                assert_eq!(asm.stored_bytes(), model.iter().flatten().sum::<usize>());
+                let sack = (held > filled && filled + 1 < capacity).then(|| {
+                    crate::raw::selective_ack::SelectiveAck::new(
+                        model
+                            .range(filled + 1..)
+                            .enumerate()
+                            .filter_map(|(i, s)| s.map(|_| i)),
+                    )
+                });
+                let got = asm.selective_ack();
+                assert_eq!(
+                    got.as_ref().map(|s| s.as_bytes()),
+                    sack.as_ref().map(|s| s.as_bytes())
+                );
+            }
+        }
     }
 }
