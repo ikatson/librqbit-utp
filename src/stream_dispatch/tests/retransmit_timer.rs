@@ -786,3 +786,76 @@ async fn fin_retransmit() {
     t.poll_once_assert_pending().await;
     t.assert_sent_empty();
 }
+
+fn st_state(ack_nr: u16, sacked: impl IntoIterator<Item = usize>) -> UtpHeader {
+    UtpHeader {
+        htype: ST_STATE,
+        wnd_size: 1024 * 1024,
+        seq_nr: 0.into(),
+        ack_nr: ack_nr.into(),
+        extensions: crate::raw::Extensions {
+            selective_ack: SelectiveAck::new_test(sacked),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+// If the backoff was only undone by the next RTT sample, it would add up over multiple separate RTOs,
+// as ACKs of retransmitted segments give no samples.
+#[tokio::test]
+async fn rto_backoff_is_reset_when_new_data_is_acked() {
+    setup_test_logging();
+    let mut t = make_test_vsock(
+        SocketOpts {
+            link_mtu: Some(calc_mtu_for_mss(5)),
+            ..Default::default()
+        },
+        false,
+    );
+    let (_r, mut w) = t.stream.take().unwrap().split();
+    w.write_all(b"helloworld").await.unwrap();
+    t.poll_once_assert_pending().await;
+    assert_eq!(
+        t.take_sent(),
+        vec![
+            cmphead!(ST_DATA, seq_nr = 101, payload = "hello"),
+            cmphead!(ST_DATA, seq_nr = 102, payload = "world"),
+        ]
+    );
+
+    let rtt = t.vsock.rtte.roundtrip_time();
+    let rto = t.vsock.rtte.retransmission_timeout();
+
+    // The backoff has to be kept while nothing is ACKed.
+    for backoff in [1, 2] {
+        t.env.increment_now(rto * backoff);
+        t.poll_once_assert_pending().await;
+        assert_eq!(
+            t.take_sent(),
+            vec![cmphead!(ST_DATA, seq_nr = 101, payload = "hello")]
+        );
+        assert_eq!(t.vsock.rtte.retransmission_timeout(), rto * backoff * 2);
+    }
+
+    // The retransmission got through.
+    t.send_msg(st_state(101, []), "");
+    t.poll_once_assert_pending().await;
+    assert_eq!(
+        t.take_sent(),
+        vec![cmphead!(ST_DATA, seq_nr = 102, payload = "world")]
+    );
+    assert_eq!(t.vsock.rtte.roundtrip_time(), rtt);
+    assert_eq!(t.vsock.rtte.retransmission_timeout(), rto);
+
+    // The next RTO must happen without the backoff.
+    t.env.increment_now(rto - Duration::from_millis(1));
+    t.poll_once_assert_pending().await;
+    t.assert_sent_empty();
+    t.env.increment_now(Duration::from_millis(1));
+    t.poll_once_assert_pending().await;
+    assert_eq!(
+        t.take_sent(),
+        vec![cmphead!(ST_DATA, seq_nr = 102, payload = "world")]
+    );
+}

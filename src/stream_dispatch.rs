@@ -971,6 +971,7 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
         {
             // Exit RTO mode.
             self.rto_retransmissions = 0;
+            self.rtte.on_new_data_acked();
 
             // Reset retransmit timer.
             if self.user_tx_segments.is_empty() && self.state.our_fin_if_unacked().is_none() {
