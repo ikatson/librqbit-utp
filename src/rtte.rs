@@ -131,6 +131,19 @@ impl RttEstimator {
         }
     }
 
+    /// Undo the backoff of on_rto_timeout(), as the remote is ACKing new data again.
+    ///
+    /// rfc6298 section 5 keeps the backoff until the next RTT sample. However ACKs of retransmitted
+    /// segments give no samples, so with multiple losses in a row the backoff would add up over separate
+    /// RTOs, even though the remote ACKs new data in between.
+    pub fn on_new_data_acked(&mut self) {
+        match &mut self.state {
+            // There's nothing to calculate it from yet.
+            RttState::Initial { .. } => {}
+            RttState::Subsequent { rto, srtt, rttvar } => *rto = calc_rto(*srtt, *rttvar),
+        }
+    }
+
     pub fn on_rto_timeout(&mut self) {
         // rfc6298 section 5.5
         match &mut self.state {

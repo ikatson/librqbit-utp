@@ -786,3 +786,147 @@ async fn fin_retransmit() {
     t.poll_once_assert_pending().await;
     t.assert_sent_empty();
 }
+
+fn st_state(ack_nr: u16, sacked: impl IntoIterator<Item = usize>) -> UtpHeader {
+    UtpHeader {
+        htype: ST_STATE,
+        wnd_size: 1024 * 1024,
+        seq_nr: 0.into(),
+        ack_nr: ack_nr.into(),
+        extensions: crate::raw::Extensions {
+            selective_ack: SelectiveAck::new_test(sacked),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+// If the backoff was only undone by the next RTT sample, it would add up over multiple separate RTOs,
+// as ACKs of retransmitted segments give no samples.
+#[tokio::test]
+async fn rto_backoff_is_reset_when_new_data_is_acked() {
+    setup_test_logging();
+    let mut t = make_test_vsock(
+        SocketOpts {
+            link_mtu: Some(calc_mtu_for_mss(5)),
+            ..Default::default()
+        },
+        false,
+    );
+    let (_r, mut w) = t.stream.take().unwrap().split();
+    w.write_all(b"helloworld").await.unwrap();
+    t.poll_once_assert_pending().await;
+    assert_eq!(
+        t.take_sent(),
+        vec![
+            cmphead!(ST_DATA, seq_nr = 101, payload = "hello"),
+            cmphead!(ST_DATA, seq_nr = 102, payload = "world"),
+        ]
+    );
+
+    let rtt = t.vsock.rtte.roundtrip_time();
+    let rto = t.vsock.rtte.retransmission_timeout();
+
+    // The backoff has to be kept while nothing is ACKed.
+    for backoff in [1, 2] {
+        t.env.increment_now(rto * backoff);
+        t.poll_once_assert_pending().await;
+        assert_eq!(
+            t.take_sent(),
+            vec![cmphead!(ST_DATA, seq_nr = 101, payload = "hello")]
+        );
+        assert_eq!(t.vsock.rtte.retransmission_timeout(), rto * backoff * 2);
+    }
+
+    // The retransmission got through.
+    t.send_msg(st_state(101, []), "");
+    t.poll_once_assert_pending().await;
+    assert_eq!(
+        t.take_sent(),
+        vec![cmphead!(ST_DATA, seq_nr = 102, payload = "world")]
+    );
+    assert_eq!(t.vsock.rtte.roundtrip_time(), rtt);
+    assert_eq!(t.vsock.rtte.retransmission_timeout(), rto);
+
+    // The next RTO must happen without the backoff.
+    t.env.increment_now(rto - Duration::from_millis(1));
+    t.poll_once_assert_pending().await;
+    t.assert_sent_empty();
+    t.env.increment_now(Duration::from_millis(1));
+    t.poll_once_assert_pending().await;
+    assert_eq!(
+        t.take_sent(),
+        vec![cmphead!(ST_DATA, seq_nr = 102, payload = "world")]
+    );
+}
+
+// Segments past the SACK depth may be ACKed long after they were delivered, once the gap before them is
+// filled. This must not be mistaken for a long RTT, not only in recovery, but also if it ended with an RTO.
+#[tokio::test]
+async fn late_acks_after_rto_in_recovery_are_not_rtt_samples() {
+    setup_test_logging();
+    const RTT: Duration = Duration::from_millis(100);
+    let mut t = make_test_vsock(
+        SocketOpts {
+            link_mtu: Some(calc_mtu_for_mss(5)),
+            ..Default::default()
+        },
+        false,
+    );
+    let (_r, mut w) = t.stream.take().unwrap().split();
+    w.write_all("helloworld".repeat(20).as_bytes())
+        .await
+        .unwrap();
+
+    // Open the window.
+    t.poll_once_assert_pending().await;
+    for ack_nr in [102, 106] {
+        t.env.increment_now(RTT);
+        t.send_msg(st_state(ack_nr, []), "");
+        t.poll_once_assert_pending().await;
+    }
+    assert_eq!(t.vsock.last_sent_seq_nr, 114.into());
+    t.take_sent();
+
+    // 107 is lost, 108-110 are SACKed, and we don't know about the rest.
+    t.env.increment_now(RTT);
+    t.send_msg(st_state(106, [0, 1, 2]), "");
+    t.poll_once_assert_pending().await;
+    assert!(t.vsock.recovery.is_recovering());
+    assert_eq!(t.take_sent()[0].header.seq_nr, 107.into());
+
+    let rtt = t.vsock.rtte.roundtrip_time();
+    let rto = t.vsock.rtte.retransmission_timeout();
+    let recovery_point = t.vsock.last_sent_seq_nr;
+    assert!(recovery_point >= 114.into());
+
+    // The retransmission is lost too, so there's an RTO.
+    t.env.increment_now(rto);
+    t.poll_once_assert_pending().await;
+    assert_eq!(
+        t.take_sent(),
+        vec![cmphead!(ST_DATA, seq_nr = 107, payload = "hello")]
+    );
+    assert!(!t.vsock.recovery.is_recovering());
+
+    // This fills the gap. 111 and 112 were sent only once, but got delivered long ago.
+    t.env.increment_now(RTT);
+    t.send_msg(st_state(112, []), "");
+    t.poll_once_assert_pending().await;
+    assert_eq!(t.vsock.rtte.roundtrip_time(), rtt);
+    assert_eq!(t.vsock.rtte.retransmission_timeout(), rto);
+
+    // Same for the ACK that reaches the recovery point.
+    t.env.increment_now(RTT);
+    t.send_msg(st_state(*recovery_point, []), "");
+    t.poll_once_assert_pending().await;
+    assert_eq!(t.vsock.rtte.roundtrip_time(), rtt);
+
+    // Now new segments are ACKed in time, so they are sampled again.
+    let last_sent = t.vsock.last_sent_seq_nr;
+    assert!(last_sent > recovery_point);
+    t.env.increment_now(RTT / 2);
+    t.send_msg(st_state(*last_sent, []), "");
+    t.poll_once_assert_pending().await;
+    assert!(t.vsock.rtte.roundtrip_time() < rtt);
+}

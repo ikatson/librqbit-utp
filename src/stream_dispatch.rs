@@ -971,6 +971,7 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
         {
             // Exit RTO mode.
             self.rto_retransmissions = 0;
+            self.rtte.on_new_data_acked();
 
             // Reset retransmit timer.
             if self.user_tx_segments.is_empty() && self.state.our_fin_if_unacked().is_none() {
@@ -1184,7 +1185,10 @@ impl<T: Transport, Env: UtpEnvironment> VirtualSocket<T, Env> {
 
         // Update RTT and RTO if not in recovery. In recovery we get very delayed info
         // for packets beyond sack depth.
-        if let (false, Some(rtt)) = (self.recovery.is_recovering(), result.on_ack_result.new_rtt) {
+        if let (true, Some(rtt)) = (
+            self.recovery.is_rtt_sample_reliable(),
+            result.on_ack_result.new_rtt,
+        ) {
             METRICS.rtt.record(rtt.as_secs_f64());
             log_every_ms_if_changed!(
                 500,
