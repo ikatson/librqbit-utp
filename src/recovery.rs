@@ -172,8 +172,17 @@ impl Recovery {
         }
     }
 
+    #[cfg(test)]
     pub fn is_recovering(&self) -> bool {
         matches!(self.phase, RecoveryPhase::Recovering { .. })
+    }
+
+    /// Can we trust the RTT samples from incoming ACKs?
+    ///
+    /// Until the recovery point is reached, an ACK that fills a gap may also cover segments past the SACK
+    /// depth, that were delivered long ago, but we didn't know. RTO during recovery doesn't change that.
+    pub fn is_rtt_sample_reliable(&self) -> bool {
+        matches!(self.phase, RecoveryPhase::CountingDuplicates { .. })
     }
 
     pub fn recovering_mut(&mut self) -> Option<&mut Recovering> {
